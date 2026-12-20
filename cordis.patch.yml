@@ -1,0 +1,48 @@
+# Replace the shipped first-prompt title provider: the title service accepts a
+# single provider, so the old row must be disabled before this one registers.
+- id: session-title-llm
+  disabled: true
+
+- insert:
+    - id: session-status-title
+      name: "dsh-session-status-title"
+      config:
+        # Master switch and retitle cadence (also editable in Settings).
+        # The first real prompt is always titled at once; later revisions wait
+        # for everyNPrompts new prompts. "继续"/"谢谢" never count.
+        enabled: true
+        trigger: every-n
+        everyNPrompts: 3
+        # Keep the accepted title while the topic has not moved.
+        preserveAccurateTitle: true
+        # "继续" / "谢谢" / "ok" never trigger a model call.
+        skipAcknowledgements: true
+        # auto | zh | en
+        language: auto
+        # Whole title budget, in display cells. The type emoji takes 1.
+        maxTitleCjkCharacters: 16
+        targetWords: 6
+        # Bounds for the auxiliary title request.
+        maxInputBytes: 8192
+        maxOutputTokens: 1500
+        timeoutMs: 90000
+        # Conversation sampling: oldest prompt as an anchor plus the newest window.
+        maxMessages: 12
+        maxCharsPerMessage: 600
+        # Workspace scope (also editable in Settings): all | only | except.
+        # Paths are matched with their subdirectories.
+        workspaceMode: all
+        workspaces: []
+        # Keyword locks: "keyword:type" per line. The type always wins over
+        # the model when the keyword shows up in the conversation.
+        keywordRules: []
+        # How often an unparsable model answer is retried.
+        maxRetries: 1
+        # name:emoji — the model picks the name, the title shows the emoji.
+        statusKinds:
+          - 开发:💻
+          - 排查:🔍
+          - 写作:📝
+          - 调研:🔬
+          - 咨询:💬
+          - 运维:⚙️

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Status session titles",
+    "description": "Builds \"type emoji + content\" session titles from the whole conversation, e.g. 💻 DSH auto-rename plugin. One glyph takes one and a half cells where a 【开发·进行中】 prefix took eight, so the visible content gets most of the sidebar row. The model only picks names from the vocabulary and the plugin composes the emoji; acknowledgements such as \"thanks\" never trigger a rename, and a manual rename is never overridden."
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "name": "dsh-session-status-title",
+  "version": "0.6.2",
+  "description": "根据整段对话自动生成「类型表情 + 内容」形式的会话标题（如 💻 DSH 自动改名插件），带设置页可调开关、类型表情词表、长度与触发时机。",
+  "type": "module",
+  "main": "./index.js",
+  "bin": {
+    "dsh-session-status-title-backfill": "./bin/backfill.js"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./core": "./core.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "index.js",
+    "client.js",
+    "core.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "install-macos.sh",
+    "uninstall.sh",
+    "test"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.js test/provider.test.js test/backfill.test.js"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "session-title",
+    "session",
+    "title",
+    "rename",
+    "auto-title",
+    "status"
+  ],
+  "author": "zhishi7u7",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhishi7u7/dsh-session-status-title.git"
+  },
+  "homepage": "https://github.com/zhishi7u7/dsh-session-status-title#readme",
+  "bugs": {
+    "url": "https://github.com/zhishi7u7/dsh-session-status-title/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    },
+    "manifestVersion": 1
+  }
+}
