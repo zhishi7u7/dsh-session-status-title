@@ -25,9 +25,11 @@
  *  - Nothing here imports @deepseek-ai/*: a profile-installed bundle is a
  *    tarball or a symlink, and bare specifiers would not resolve from it.
  */
-import { readFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 
 import {
   acknowledgementOnly,
@@ -61,6 +63,15 @@ export const SETTINGS_PATH = '/plugins/dsh-session-status-title/config.json'
 /** How many recent title changes are remembered for the browser half. */
 const NOTICE_LIMIT = 30
 
+/** On-disk shape of a persisted Session and its current title row. */
+const SESSION_LOG_NAME = 'session.v4.jsonl.zstd'
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const BACKUP_DIR_NAME = 'backup-before-workspace-reset'
+
+function dshHomeDir() {
+  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
+}
+
 /** Route for the auxiliary title call: the configured pair, else the logged main request. */
 function resolveRoute(config, request) {
   if (config.route !== undefined) return config.route
@@ -80,6 +91,186 @@ function report(ctx, message, error) {
   } catch {
     /* diagnostics are best effort */
   }
+}
+
+/** Frame offsets in a persisted log; every event batch is its own zstd frame. */
+function frameStarts(buf) {
+  const starts = []
+  let index = buf.indexOf(ZSTD_MAGIC, 0)
+  while (index >= 0) {
+    starts.push(index)
+    index = buf.indexOf(ZSTD_MAGIC, index + 4)
+  }
+  return starts
+}
+
+/** Decode every zstd frame of one stored session log into its events. */
+export function readStoredEvents(logPath) {
+  const buf = readFileSync(logPath)
+  const starts = frameStarts(buf)
+  const events = []
+  for (let i = 0; i < starts.length; i += 1) {
+    const end = i + 1 < starts.length ? starts[i + 1] : buf.length
+    let text = ''
+    try {
+      text = zstdDecompressSync(buf.subarray(starts[i], end)).toString('utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n')) {
+      if (line.length === 0) continue
+      try { events.push(JSON.parse(line)) } catch { /* a torn line must not abort the scan */ }
+    }
+  }
+  return events
+}
+
+/** Text a human typed, flattened from the content blocks of a user/message event. */
+function humanTextOf(event) {
+  const content = event?.data?.message?.content ?? event?.data?.content ?? []
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(part => part?.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join(' ')
+    .trim()
+}
+
+/** Human prompts cited by titles: only source.kind === 'user', never injected context. */
+export function humanPromptMessages(events) {
+  const out = []
+  for (const event of events) {
+    if (event?.type !== 'user/message' || event?.data?.source?.kind !== 'user') continue
+    const text = humanTextOf(event)
+    if (text.length === 0) continue
+    out.push({ seq: event.seq, text })
+  }
+  return out
+}
+
+/** Latest title event in a log, or undefined for a session that has none yet. */
+export function latestStoredTitle(events) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i]?.type === 'session/title') return events[i]
+  }
+  return undefined
+}
+
+/** Provider/model of the latest logged main request, used for a stored session's title call. */
+export function storedRequestRoute(events) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event?.type !== 'request/header') continue
+    const config = event?.data?.header?.config
+    if (typeof config?.provider === 'string' && typeof config?.model === 'string') {
+      return { provider: config.provider, model: config.model }
+    }
+  }
+  return undefined
+}
+
+/** True when cwd is the workspace itself or a directory inside it. */
+function inWorkspace(workspace, cwd) {
+  const root = normalizeWorkspacePath(workspace)
+  const target = normalizeWorkspacePath(cwd)
+  if (root.length === 0 || target.length === 0) return false
+  return target === root || target.startsWith(root.endsWith('/') ? root : root + '/')
+}
+
+/**
+ * Every stored session that belongs to one workspace, from the projection cache.
+ *
+ * identity.cwd in the cache is the same workspace path the sidebar grouped the
+ * session under; the log is located by scanning the encoded sessions folders
+ * because their names are not reversible.
+ */
+export function listWorkspaceSessions(home, workspace) {
+  const cacheRoot = join(home, 'storages', 'session_projcache', 'sessions')
+  const sessionsRoot = join(home, 'sessions')
+  let cacheNames = []
+  let workspaceDirs = []
+  try { cacheNames = readdirSync(cacheRoot).filter(name => name.endsWith('.json')) } catch { return [] }
+  try {
+    workspaceDirs = readdirSync(sessionsRoot)
+      .map(name => join(sessionsRoot, name))
+      .filter(path => existsSync(path))
+  } catch { /* no stored sessions */ }
+
+  const out = []
+  for (const name of cacheNames) {
+    const cachePath = join(cacheRoot, name)
+    let doc
+    try { doc = JSON.parse(readFileSync(cachePath, 'utf8')) } catch { continue }
+    const cwd = doc?.record?.identity?.cwd
+    if (typeof cwd !== 'string' || !inWorkspace(workspace, cwd)) continue
+    const sessionId = name.slice(0, -'.json'.length)
+    let logPath
+    for (const dir of workspaceDirs) {
+      const candidate = join(dir, sessionId, SESSION_LOG_NAME)
+      if (existsSync(candidate)) { logPath = candidate; break }
+    }
+    const titleRow = doc?.record?.rows?.title
+    out.push({
+      sessionId,
+      cachePath,
+      logPath,
+      cwd,
+      createdAt: Number(doc?.record?.identity?.createdAt) || 0,
+      before: typeof titleRow?.val === 'string' ? titleRow.val : null,
+    })
+  }
+  out.sort((left, right) => right.createdAt - left.createdAt)
+  return out
+}
+
+/**
+ * Append one accepted title to a session that is NOT live, and update both the
+ * log and the projection-cache row the sidebar reads right now.
+ *
+ * This mirrors bin/backfill.js apply: backup first, cache then log. The caller
+ * must make sure the host is not holding this session in memory.
+ */
+export function writeStoredTitle({ home, jobId, entry, title, messageSeqs, route }) {
+  const events = readStoredEvents(entry.logPath)
+  let lastSeq = 0
+  for (const event of events) {
+    if (Number.isInteger(event?.seq) && event.seq > lastSeq) lastSeq = event.seq
+  }
+  const seq = lastSeq + 1
+  const human = humanPromptMessages(events).map(message => message.seq)
+  const cited = humanCitationSeqs(messageSeqs, seq, human)
+  if (cited.length === 0) throw new Error('session has no human prompt to cite')
+
+  const event = {
+    type: 'session/title',
+    seq,
+    time: Date.now(),
+    data: {
+      title,
+      messageSeqs: cited,
+      source: { kind: 'provider', provider: name, model: route },
+    },
+  }
+
+  const backupDir = join(home, 'storages', 'session_projcache', BACKUP_DIR_NAME, jobId)
+  mkdirSync(backupDir, { recursive: true })
+  copyFileSync(entry.logPath, join(backupDir, entry.sessionId + '.session.v4.jsonl.zstd'))
+  copyFileSync(entry.cachePath, join(backupDir, entry.sessionId + '.projcache.json'))
+
+  const doc = JSON.parse(readFileSync(entry.cachePath, 'utf8'))
+  const before = doc?.record?.rows?.title?.val ?? null
+  doc.record.rows.title = { ver: 1, seq, val: title }
+  const tmp = entry.cachePath + '.' + process.pid + '.' + seq + '.tmp-reset'
+  try {
+    writeFileSync(tmp, JSON.stringify(doc))
+    renameSync(tmp, entry.cachePath)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    throw error
+  }
+  // Appending one independent zstd frame is what the host's own persistence does.
+  writeFileSync(entry.logPath, zstdCompressSync(Buffer.from(JSON.stringify(event) + '\n')), { flag: 'a' })
+  return { before, seq }
 }
 
 /**
@@ -208,6 +399,8 @@ export function apply(ctx, raw) {
   const notices = []
   /** Sessions with a rename already running, so two never overlap. */
   const running = new Set()
+  /** Sessions a workspace reset is forcing right now: bypass cadence, pin and scope once. */
+  const forcedSessions = new Set()
 
   const publish = (sessionId, title, kind) => {
     notices.unshift({
@@ -228,28 +421,29 @@ export function apply(ctx, raw) {
         async generate(request) {
           const messages = request.messages
           const current = request.currentTitle
+          const key = request.session?.id ?? 'unknown'
+          const isForced = forcedSessions.has(key)
 
           // Workspace scope is decided per request, not at registration: the
           // provider is global to the profile and one session may be open in a
           // workspace the settings page excluded.
-          if (!workspaceAllowed(settings, request.session?.header?.cwd ?? request.session?.cwd)) {
+          if (!isForced && !workspaceAllowed(settings, request.session?.header?.cwd ?? request.session?.cwd)) {
             return restateTitle(current, messages, settings)
           }
 
           // A manual rename is final; the host pins user-sourced titles and this
           // provider must never talk over one.
-          if (current?.source?.kind === 'user') return restateTitle(current, messages, settings)
+          if (!isForced && current?.source?.kind === 'user') return restateTitle(current, messages, settings)
 
           // One rename per session at a time. The host supersedes older work,
           // but a second request while the first is still streaming would still
           // cost a second call.
-          const key = request.session?.id ?? 'unknown'
-          if (running.has(key)) return restateTitle(current, messages, settings)
+          if (running.has(key) && !isForced) return restateTitle(current, messages, settings)
           running.add(key)
 
           try {
             /** Type glyph already on screen, reused when a revision cannot resolve a kind. */
-            const carry = splitTitle(current?.title).emoji
+            const carry = isForced ? '' : splitTitle(current?.title).emoji
 
             // Has THIS plugin named the session yet? The host writes its own
             // fallback title before the provider runs, so a defined currentTitle
@@ -264,7 +458,11 @@ export function apply(ctx, raw) {
               ? messages.filter(message => !acknowledgementOnly(message.text))
               : messages
 
-            if (ours) {
+            if (isForced) {
+              // A workspace reset ignores the cadence and re-derives the title
+              // from the conversation alone; the old title is not an anchor.
+              if (counted.length === 0) return restateTitle(current, messages, settings)
+            } else if (ours) {
               // Already named: wait for the configured number of new prompts.
               const covered = lastCoveredSeq(current)
               const fresh = counted.filter(message => message.seq > covered)
@@ -274,7 +472,7 @@ export function apply(ctx, raw) {
               return restateTitle(current, messages, settings)
             }
 
-            const selected = selectInput(counted, current?.title ?? null, settings)
+            const selected = selectInput(counted, isForced ? null : current?.title ?? null, settings)
             const route = resolveRoute(settings, request)
             try {
               const parts = await requestTitle(ctx, settings, request, route, selected, 0)
@@ -291,7 +489,7 @@ export function apply(ctx, raw) {
               // the request's own sequence, not by numeric sort.
               const ordered = seqs.filter((seq, index) => seqs.indexOf(seq) === index)
               const title = composeTitle(kind, parts.content, settings, carry)
-              publish(key, title, ours ? 'updated' : 'created')
+              publish(key, title, isForced ? 'reset' : ours ? 'updated' : 'created')
               return {
                 title,
                 messageSeqs: humanCitationSeqs(ordered, newestSeq + 1, undefined)
@@ -303,6 +501,9 @@ export function apply(ctx, raw) {
               // screen; a session we have not named yet stays "not ours", so the
               // next prompt retries the first drawing immediately.
               report(ctx, ours ? 'title revision failed; keeping the current title' : 'first title request failed', error)
+              // A forced reset is an explicit request: let it fail loudly so the
+              // settings page reports the failure instead of showing a fake success.
+              if (isForced) throw error
               return { ...restateTitle(current, messages, settings), model: route }
             }
           } finally {
@@ -317,7 +518,167 @@ export function apply(ctx, raw) {
     }
   }
 
-  registerSettingsRoute(ctx, { settings, notices, publish })
+  /** Running or most recently finished workspace reset, polled by the settings page. */
+  let resetJob = null
+
+  /**
+   * Re-name one LIVE session through the host title service. The forced marker
+   * tells this plugin's provider to bypass cadence, workspace scope and the
+   * manual-title pin for this one explicit reset.
+   */
+  async function resetLive(entry, live) {
+    const item = { sessionId: entry.sessionId, before: entry.before, status: 'skipped' }
+    const events = typeof live.snapshotEvents === 'function' ? live.snapshotEvents() : []
+    const titleEvent = latestStoredTitle(events)
+    if (typeof titleEvent?.data?.title === 'string') item.before = titleEvent.data.title
+    const prompts = humanPromptMessages(events)
+    const counted = settings.skipAcknowledgements ? prompts.filter(message => !acknowledgementOnly(message.text)) : prompts
+    if (counted.length === 0) {
+      item.reason = 'no-human-prompt'
+      return item
+    }
+    const headerConfig = typeof live.requestHeader === 'function' ? live.requestHeader()?.config : undefined
+    const routeReady = settings.route !== undefined
+      || (typeof headerConfig?.provider === 'string' && typeof headerConfig?.model === 'string')
+    if (!routeReady) {
+      item.reason = 'no-route'
+      return item
+    }
+    const titleService = ctx.get('sessionTitle')
+    if (titleService === undefined || typeof titleService.refresh !== 'function') {
+      item.status = 'failed'
+      item.error = 'the host has no title service'
+      return item
+    }
+    forcedSessions.add(entry.sessionId)
+    try {
+      const snapshot = await titleService.refresh(live)
+      item.after = typeof snapshot?.title === 'string' ? snapshot.title : null
+      item.status = 'ok'
+      if (item.after !== null) publish(entry.sessionId, item.after, 'reset')
+    } finally {
+      forcedSessions.delete(entry.sessionId)
+    }
+    return item
+  }
+
+  /** Worker: reset every conversation of one workspace, newest first, one model call at a time. */
+  async function runWorkspaceReset(job, entries) {
+    const home = dshHomeDir()
+    try {
+      for (const entry of entries) {
+        const item = { sessionId: entry.sessionId, before: entry.before, status: 'skipped' }
+        try {
+          const sessions = ctx.get('sessions')
+          const live = typeof sessions?.get === 'function' ? sessions.get(entry.sessionId) : undefined
+          let result
+          if (live !== undefined) {
+            result = await resetLive(entry, live)
+          } else if (!entry.logPath || !existsSync(entry.logPath)) {
+            result = { ...item, reason: 'no-log' }
+          } else {
+            const events = readStoredEvents(entry.logPath)
+            const titleEvent = latestStoredTitle(events)
+            if (typeof titleEvent?.data?.title === 'string') item.before = titleEvent.data.title
+            const prompts = humanPromptMessages(events)
+            const counted = settings.skipAcknowledgements ? prompts.filter(message => !acknowledgementOnly(message.text)) : prompts
+            if (counted.length === 0) {
+              result = { ...item, reason: 'no-human-prompt' }
+            } else {
+              const route = settings.route ?? storedRequestRoute(events)
+              if (route === undefined) {
+                result = { ...item, reason: 'no-route' }
+              } else {
+                const selected = selectInput(counted, null, settings)
+                const parts = await requestTitle(ctx, settings, {
+                  signal: new AbortController().signal,
+                  session: { id: entry.sessionId },
+                }, route, selected, 0)
+                const locked = keywordMatch(settings.keywordRules, selected.messages.map(message => message.text).join(' '))
+                const kind = locked ?? parts.kind
+                const title = composeTitle(kind, parts.content, settings, '')
+                const written = writeStoredTitle({
+                  home,
+                  jobId: job.id,
+                  entry,
+                  title,
+                  messageSeqs: selected.messages.map(message => message.seq),
+                  route,
+                })
+                if (typeof written.before === 'string') item.before = written.before
+                item.after = title
+                item.status = 'ok'
+                publish(entry.sessionId, title, 'reset')
+                result = item
+              }
+            }
+          }
+          item.status = result.status
+          if (result.before !== undefined) item.before = result.before
+          if (result.after !== undefined) item.after = result.after
+          if (result.reason !== undefined) item.reason = result.reason
+          if (result.error !== undefined) item.error = result.error
+        } catch (error) {
+          item.status = 'failed'
+          item.error = error instanceof Error ? error.message : String(error)
+        }
+        job.items.push(item)
+        job.processed += 1
+        if (item.status === 'ok') job.succeeded += 1
+        else if (item.status === 'failed') job.failed += 1
+        else job.skipped += 1
+      }
+    } catch (error) {
+      job.status = 'error'
+      job.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (job.status === 'running') job.status = 'done'
+      job.finishedAt = Date.now()
+    }
+  }
+
+  /** Start the one-click workspace reset; returns immediately with a pollable job. */
+  function startWorkspaceReset(rawWorkspace, rawTitle) {
+    const workspace = typeof rawWorkspace === 'string' ? normalizeWorkspacePath(rawWorkspace) : ''
+    if (workspace.length === 0) return { ok: false, error: 'no workspace selected' }
+    if (resetJob !== null && resetJob.status === 'running') {
+      return { ok: false, error: 'a workspace reset is already running', resetJob }
+    }
+    const home = dshHomeDir()
+    const entries = listWorkspaceSessions(home, workspace)
+    const id = 'reset-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex')
+    const known = listWorkspaces().find(item => item.path === workspace)
+    const workspaceTitle = typeof rawTitle === 'string' && rawTitle.length > 0
+      ? rawTitle
+      : known?.title ?? workspace
+    const job = {
+      id,
+      workspace,
+      workspaceTitle,
+      startedAt: Date.now(),
+      finishedAt: null,
+      status: 'running',
+      total: entries.length,
+      processed: 0,
+      succeeded: 0,
+      skipped: 0,
+      failed: 0,
+      error: null,
+      backupDir: join(home, 'storages', 'session_projcache', BACKUP_DIR_NAME, id),
+      items: [],
+    }
+    resetJob = job
+    void runWorkspaceReset(job, entries)
+    return { ok: true, resetJob: job }
+  }
+
+  registerSettingsRoute(ctx, {
+    settings,
+    notices,
+    publish,
+    getResetJob: () => resetJob,
+    startWorkspaceReset,
+  })
 }
 
 /** Render one vocabulary as the editable "label:emoji" list the page shows. */
@@ -386,7 +747,7 @@ export function sanitizePatch(body) {
  * unreadable registry is not an error — the page then falls back to free text.
  */
 function listWorkspaces() {
-  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const home = dshHomeDir()
   try {
     const raw = readFileSync(join(home, 'storages', 'workspace.json'), 'utf8')
     const doc = JSON.parse(raw)
@@ -435,9 +796,8 @@ function sanitizeVocabulary(value) {
  * the Settings page fetching a 404. ctx.inject re-runs this child whenever the
  * service appears, which keeps the route alive across restarts and reloads.
  *
- * Besides the configuration the route also serves the recent-title notices and
- * accepts an explicit "retitle this session now" request, which is what the
- * browser half's button calls.
+ * Besides the configuration the route serves the recent-title notices and the
+ * one-click workspace reset job the browser half starts and polls.
  */
 function registerSettingsRoute(ctx, state) {
   const mount = child => {
@@ -452,28 +812,6 @@ function registerSettingsRoute(ctx, state) {
         'content-length': Buffer.byteLength(body),
       })
       res.end(body)
-    }
-
-    /** Rename one live session right now, bypassing the cadence. */
-    const refresh = async (sessionId) => {
-      if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        return { ok: false, error: 'no session id' }
-      }
-      const sessions = ctx.get('sessions')
-      const session = sessions === undefined ? undefined : sessions.get(sessionId)
-      if (session === undefined) {
-        return { ok: false, error: 'that session is not open in this host' }
-      }
-      const titleService = ctx.get('sessionTitle')
-      if (titleService === undefined || typeof titleService.refresh !== 'function') {
-        return { ok: false, error: 'the host has no title service' }
-      }
-      try {
-        const snapshot = await titleService.refresh(session)
-        return { ok: true, title: snapshot?.title ?? null }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
     }
 
     const handler = async (req, res) => {
@@ -491,6 +829,7 @@ function registerSettingsRoute(ctx, state) {
             canSave: editor !== undefined,
             workspaceChoices: listWorkspaces(),
             notices: state.notices,
+            resetJob: state.getResetJob(),
           })
           return
         }
@@ -502,8 +841,8 @@ function registerSettingsRoute(ctx, state) {
         for await (const chunk of req) chunks.push(chunk)
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
 
-        if (body?.action === 'refresh') {
-          reply(res, 200, await refresh(body.sessionId))
+        if (body?.action === 'reset-workspace') {
+          reply(res, 200, state.startWorkspaceReset(body.workspace, body.workspaceTitle))
           return
         }
 
@@ -523,6 +862,7 @@ function registerSettingsRoute(ctx, state) {
           canSave: true,
           workspaceChoices: listWorkspaces(),
           notices: state.notices,
+          resetJob: state.getResetJob(),
         })
       } catch (error) {
         reply(res, 500, { error: error instanceof Error ? error.message : String(error) })

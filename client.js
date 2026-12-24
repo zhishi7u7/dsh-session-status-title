@@ -18,14 +18,6 @@ window.__ModuleLoader__.load({
     const NS = 'session-status-title'
 
     /**
-     * The mounted client context.
-     *
-     * The settings page is a React component and cannot receive the context as
-     * a prop, so the plugin keeps it here once apply() has run.
-     */
-    let hostContext = null
-
-    /**
      * Read one route response. The host answers this path only while the plugin
      * row is active; a cold start or a disabled row yields the app's HTML 404
      * instead of JSON, and a bare response.json() would then fail with an
@@ -81,16 +73,29 @@ window.__ModuleLoader__.load({
         keywordRules: '关键词锁定',
         keywordRulesHint: '每行一条「关键词:类型」。对话里出现这个关键词时，类型一定用它，不问模型。例：论文:写作',
         keywordRulesEmpty: '还没有规则，标题类型完全由模型决定。',
-        retitleNow: '立刻重命名当前会话',
-        retitleRunning: '正在改名…',
-        retitleDone: '已重命名：',
-        retitleFailed: '改名失败：',
-        noSession: '找不到当前会话。',
+        resetWorkspace: '重置某个工作区的对话命名',
+        resetWorkspaceHint: '选一个工作区后一键重置：把该工作区下所有对话的现有标题清空重来，按当前配置重新生成标题。用于批量修复命名失败、停在首句截断的旧对话；手动改过名的对话也会被重置。',
+        pickWorkspace: '请选择工作区…',
+        noWorkspaceChoices: '还没有可用的工作区。',
+        resetWorkspaceButton: '一键重置该工作区全部对话命名',
+        resetWorkspaceRunning: '正在重置…',
+        resetWorkspaceDone: '重置完成',
+        resetWorkspaceError: '重置失败：',
+        batchProcessed: '已处理',
+        batchOk: '成功',
+        batchSkipped: '跳过',
+        batchFailed: '失败',
+        batchRefreshTip: '完成后刷新页面，侧栏就会显示新标题。',
+        batchBackup: '原会话日志与标题缓存已备份到：',
+        batchNone: '这个工作区里没有找到对话。',
+        skipNoPrompt: '没有可命名的用户发言',
+        skipNoRoute: '没有可用的模型路由',
+        skipNoLog: '找不到会话日志',
         notices: '最近的改名',
         noticesEmpty: '还没有改名记录。',
-        noticesHint: '立刻重新命名一次当前会话，不用等间隔攒够。',
         noticeCreated: '新建',
         noticeUpdated: '更新',
+        noticeReset: '重置',
         preview: '预览',
         save: '保存',
         saving: '保存中…',
@@ -138,16 +143,29 @@ window.__ModuleLoader__.load({
         keywordRules: 'Keyword locks',
         keywordRulesHint: 'One "keyword:type" per line. When the keyword appears, that type always wins over the model. Example: 论文:写作',
         keywordRulesEmpty: 'No rules yet — the model picks every type.',
-        retitleNow: 'Retitle this session now',
-        retitleRunning: 'Renaming…',
-        retitleDone: 'Retitled: ',
-        retitleFailed: 'Rename failed: ',
-        noSession: 'No current session.',
+        resetWorkspace: 'Reset conversation names in a workspace',
+        resetWorkspaceHint: 'Pick a workspace and reset it in one click: every conversation there is renamed again from scratch with the current settings. Use it to fix conversations stuck on a failed or truncated title. Manually renamed conversations are reset too.',
+        pickWorkspace: 'Choose a workspace…',
+        noWorkspaceChoices: 'No workspace available yet.',
+        resetWorkspaceButton: 'Reset and rename every conversation in this workspace',
+        resetWorkspaceRunning: 'Resetting…',
+        resetWorkspaceDone: 'Reset finished',
+        resetWorkspaceError: 'Reset failed: ',
+        batchProcessed: 'processed',
+        batchOk: 'ok',
+        batchSkipped: 'skipped',
+        batchFailed: 'failed',
+        batchRefreshTip: 'Refresh the page when it finishes to see the new titles in the sidebar.',
+        batchBackup: 'Original session logs and title caches were backed up to: ',
+        batchNone: 'No conversations were found in this workspace.',
+        skipNoPrompt: 'no human prompt to name',
+        skipNoRoute: 'no model route available',
+        skipNoLog: 'session log not found',
         notices: 'Recent renames',
         noticesEmpty: 'No renames yet.',
-        noticesHint: 'Retitle the current session right now, without waiting for the interval.',
         noticeCreated: 'created',
         noticeUpdated: 'updated',
+        noticeReset: 'reset',
         preview: 'Preview',
         save: 'Save',
         saving: 'Saving…',
@@ -361,27 +379,12 @@ window.__ModuleLoader__.load({
           h('span', { style: s.wsPath }, row.path))))
     }
 
-    /**
-     * The session the sidebar is showing, from the client's own store.
-     *
-     * The settings page lives outside any conversation, so the only way to know
-     * which session "retitle now" means is to ask the client store.
-     */
-    function currentSessionId() {
-      try {
-        const ctx = hostContext
-        const sessions = ctx?.get?.('sessions')
-        const list = sessions?.list?.getSnapshot?.()
-        const rows = list?.byId ?? {}
-        const current = ctx?.get?.('uiSession')?.current?.value?.key
-        if (typeof current === 'string' && rows[current] !== undefined) return current
-        // Fall back to the newest non-blank session.
-        const ids = Object.keys(rows).filter(id => rows[id]?.blank !== true)
-        ids.sort((left, right) => (rows[right]?.updatedAt ?? 0) - (rows[left]?.updatedAt ?? 0))
-        return ids.length > 0 ? ids[0] : null
-      } catch {
-        return null
-      }
+    /** Human-readable reason for one skipped conversation in a workspace reset. */
+    function skipReason(t, reason) {
+      if (reason === 'no-human-prompt') return t.skipNoPrompt
+      if (reason === 'no-route') return t.skipNoRoute
+      if (reason === 'no-log') return t.skipNoLog
+      return reason ?? ''
     }
 
     function SettingsPage(props) {
@@ -394,8 +397,10 @@ window.__ModuleLoader__.load({
       const [canSave, setCanSave] = React.useState(true)
       const [choices, setChoices] = React.useState([])
       const [notices, setNotices] = React.useState([])
-      const [retitling, setRetitling] = React.useState(false)
-      const [retitled, setRetitled] = React.useState(null)
+      const [resetWorkspace, setResetWorkspace] = React.useState('')
+      const [startingReset, setStartingReset] = React.useState(false)
+      const [resetError, setResetError] = React.useState(null)
+      const [job, setJob] = React.useState(null)
 
       React.useEffect(() => {
         let alive = true
@@ -409,8 +414,11 @@ window.__ModuleLoader__.load({
             setDoc(payload.config)
             setDraft(payload.config)
             setCanSave(payload.canSave !== false)
-            setChoices(Array.isArray(payload.workspaceChoices) ? payload.workspaceChoices : [])
+            const workspaceChoices = Array.isArray(payload.workspaceChoices) ? payload.workspaceChoices : []
+            setChoices(workspaceChoices)
             if (Array.isArray(payload.notices)) setNotices(payload.notices)
+            if (payload.resetJob !== undefined) setJob(payload.resetJob)
+            if (workspaceChoices.length === 1) setResetWorkspace(current => current || workspaceChoices[0].path)
             setStatus({ kind: 'idle', text: '' })
           } catch (error) {
             if (!alive) return
@@ -425,7 +433,7 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [])
 
-      // Renames happen in the background, so the page polls for them.
+      // Renames and the workspace reset job happen in the background, so the page polls.
       React.useEffect(() => {
         let alive = true
         const tick = async () => {
@@ -434,40 +442,38 @@ window.__ModuleLoader__.load({
             const { payload } = await readJson(response)
             if (!alive || !response.ok) return
             if (Array.isArray(payload.notices)) setNotices(payload.notices)
+            if (payload.resetJob !== undefined) setJob(payload.resetJob)
           } catch {
             /* the page keeps the last list; the next tick tries again */
           }
         }
-        const timer = setInterval(tick, 4000)
+        const timer = setInterval(tick, 1500)
         return () => { alive = false; clearInterval(timer) }
       }, [])
 
-      /** Ask the host to rename the current session right now. */
-      const retitle = async () => {
-        const sessionId = currentSessionId()
-        if (sessionId === null) {
-          setRetitled({ kind: 'error', text: t.noSession })
+      /** Ask the host to reset and re-name every conversation of the chosen workspace. */
+      const startReset = async () => {
+        if (resetWorkspace === '') {
+          setResetError(t.noWorkspaceChoices)
           return
         }
-        setRetitling(true)
-        setRetitled(null)
+        setStartingReset(true)
+        setResetError(null)
         try {
           const response = await fetch(URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ action: 'refresh', sessionId }),
+            body: JSON.stringify({ action: 'reset-workspace', workspace: resetWorkspace }),
           })
           const { payload } = await readJson(response)
           if (!response.ok) throw new Error(payload?.error ?? ('HTTP ' + response.status))
-          if (payload?.ok !== true) throw new Error(payload?.error ?? t.retitleFailed)
-          setRetitled({ kind: 'ok', text: t.retitleDone + (payload.title ?? '') })
-          const fresh = await fetch(URL, { cache: 'no-store' })
-          const body = await readJson(fresh)
-          if (Array.isArray(body.payload?.notices)) setNotices(body.payload.notices)
+          if (payload?.ok !== true) throw new Error(payload?.error ?? t.resetWorkspaceError)
+          if (payload.resetJob !== undefined) setJob(payload.resetJob)
+          if (Array.isArray(payload.workspaceChoices)) setChoices(payload.workspaceChoices)
         } catch (error) {
-          setRetitled({ kind: 'error', text: t.retitleFailed + (error instanceof Error ? error.message : String(error)) })
+          setResetError(t.resetWorkspaceError + (error instanceof Error ? error.message : String(error)))
         } finally {
-          setRetitling(false)
+          setStartingReset(false)
         }
       }
 
@@ -604,23 +610,69 @@ window.__ModuleLoader__.load({
             : null),
 
         h('div', { style: s.card },
-          h('div', { style: s.row },
-            h('div', { style: s.rowText },
-              h('span', { style: s.label }, t.retitleNow),
-              h('span', { style: s.hint }, t.noticesHint ?? '')),
+          h('h3', { style: s.heading }, t.resetWorkspace),
+          h('p', { style: s.hint }, t.resetWorkspaceHint),
+          h('div', { style: s.actions },
+            h('select', {
+              style: { ...s.select, minWidth: 0, flex: '1 1 auto' },
+              value: resetWorkspace, 'aria-label': t.resetWorkspace,
+              disabled: startingReset || (job !== null && job.status === 'running'),
+              onChange: event => { setResetWorkspace(event.target.value); setResetError(null) },
+            },
+              h('option', { value: '', disabled: true }, choices.length === 0 ? t.noWorkspaceChoices : t.pickWorkspace),
+              choices.map(choice => h('option', { key: choice.path, value: choice.path }, choice.title + ' — ' + choice.path))),
             h('button', {
-              type: 'button', style: s.primary, disabled: retitling,
-              onClick: () => { void retitle() },
-            }, retitling ? t.retitleRunning : t.retitleNow)),
-          retitled !== null
-            ? h('p', { style: s.status(retitled.kind) }, retitled.text)
+              type: 'button', style: s.primary,
+              disabled: startingReset || resetWorkspace === '' || (job !== null && job.status === 'running'),
+              onClick: () => { void startReset() },
+            }, job !== null && job.status === 'running' ? t.resetWorkspaceRunning : t.resetWorkspaceButton)),
+          resetError !== null
+            ? h('p', { style: s.status('error') }, resetError)
             : null,
-          notices.length === 0
-            ? h('p', { style: s.hint }, t.noticesEmpty)
-            : h('div', { style: s.noticeList },
-              notices.slice(0, 10).map(notice => h('div', { key: notice.id, style: s.noticeRow },
-                h('span', { style: s.noticeTitle }, notice.title),
-                h('span', { style: s.noticeKind }, notice.kind === 'created' ? t.noticeCreated : t.noticeUpdated))))),
+          job !== null
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('p', { style: s.status(job.status === 'error' ? 'error' : job.status === 'done' ? 'ok' : 'idle') },
+                  (job.status === 'running' ? t.resetWorkspaceRunning : t.resetWorkspaceDone)
+                  + ' · ' + t.batchProcessed + ' ' + job.processed + '/' + job.total
+                  + ' · ' + t.batchOk + ' ' + job.succeeded
+                  + ' · ' + t.batchSkipped + ' ' + job.skipped
+                  + ' · ' + t.batchFailed + ' ' + job.failed),
+                job.status === 'error' && job.error
+                  ? h('p', { style: s.status('error') }, String(job.error))
+                  : null,
+                job.status === 'done'
+                  ? h('p', { style: s.hint }, job.total === 0 ? t.batchNone : t.batchRefreshTip)
+                  : null,
+                Array.isArray(job.items) && job.items.length > 0
+                  ? h('div', { style: { ...s.noticeList, maxHeight: 220, overflowY: 'auto' } },
+                    job.items.slice().reverse().map(item => h('div', { key: item.sessionId, style: s.noticeRow },
+                      h('span', {
+                        style: s.noticeTitle,
+                        title: item.status === 'ok' ? (item.before ?? item.after ?? item.sessionId) : (item.error ?? item.reason ?? ''),
+                      }, item.status === 'ok'
+                        ? (item.after ?? item.before ?? item.sessionId)
+                        : item.status === 'failed'
+                          ? t.batchFailed + ' · ' + (item.before ?? item.sessionId)
+                          : t.batchSkipped + ' · ' + (item.before ?? item.sessionId)),
+                      h('span', { style: s.noticeKind },
+                        item.status === 'ok'
+                          ? t.batchOk
+                          : item.status === 'failed'
+                            ? (item.error ?? '')
+                            : skipReason(t, item.reason)))))
+                  : null,
+                job.status === 'done' && job.succeeded > 0
+                  ? h('p', { style: s.hint }, t.batchBackup + ' ' + job.backupDir)
+                  : null)
+            : null,
+          h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 } },
+            h('span', { style: s.label }, t.notices),
+            notices.length === 0
+              ? h('p', { style: s.hint }, t.noticesEmpty)
+              : h('div', { style: s.noticeList },
+                notices.slice(0, 10).map(notice => h('div', { key: notice.id, style: s.noticeRow },
+                  h('span', { style: s.noticeTitle }, notice.title),
+                  h('span', { style: s.noticeKind }, notice.kind === 'created' ? t.noticeCreated : notice.kind === 'reset' ? t.noticeReset : t.noticeUpdated)))))),
 
         h('div', { style: s.actions },
           h('button', {
@@ -644,7 +696,6 @@ window.__ModuleLoader__.load({
       // profile that lacks one still shows the page.
       inject: ['slots'],
       apply(ctx) {
-        hostContext = ctx
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: NS,
