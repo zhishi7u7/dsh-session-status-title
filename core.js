@@ -356,33 +356,70 @@ export function contentBudget(config, kind) {
  * carryEmoji is the type emoji of the previous title, reused when this round
  * could not resolve a type, so the glyph never flickers away on a bad response.
  */
-export function composeTitle(kind, content, config, carryEmoji) {
+export function composeTitle(kind, content, config, carryEmoji, suffix = '') {
   const resolved = statusPrefix(kind)
   const prefix = resolved.length > 0
     ? resolved
     : typeof carryEmoji === 'string' && carryEmoji.length > 0 ? carryEmoji + ' ' : ''
-  const budget = Math.max(2, Math.floor(config.maxTitleCjkCharacters - measureWidth(prefix)))
+  const tail = typeof suffix === 'string' ? suffix : ''
+  const budget = Math.max(2, Math.floor(config.maxTitleCjkCharacters - measureWidth(prefix) - measureWidth(tail)))
   let body = clipToWidth(normalizeContent(content), budget)
-  if (body.length === 0) return prefix.trimEnd()
+  if (body.length === 0) return (prefix + tail).trimEnd()
 
   // The host stores titles in a bounded field; a vocabulary entry with a long
   // ZWJ emoji chain (or a carried legacy prefix) can push the composed title
   // past it even when the content budget is respected. Trim the body until the
   // whole title fits, so a title is never rejected at write time.
-  let title = prefix + body
+  let title = prefix + body + tail
   // Shrink by one display cell at a time; a body can measure 1 cell yet still
   // carry many bytes (a ZWJ chain), so fall back to dropping code points once
   // the cell walk stops making progress.
   const cells = measureWidth(body)
   for (let i = 0; i < cells + 8 && Buffer.byteLength(title, 'utf8') > TITLE_BYTE_CEILING; i += 1) {
     body = clipToWidth(body, Math.max(1, measureWidth(body) - 1))
-    title = prefix + body
+    title = prefix + body + tail
   }
   while (Buffer.byteLength(title, 'utf8') > TITLE_BYTE_CEILING && body.length > 0) {
     body = Array.from(body).slice(0, -1).join('')
-    title = prefix + body
+    title = prefix + body + tail
   }
-  return body.length === 0 ? prefix.trimEnd() : title
+  return body.length === 0 ? (prefix + tail).trimEnd() : title
+}
+
+/** Comparison key for "is this the same title": type glyph, spacing and case do not matter. */
+export function titleDedupeKey(title) {
+  return normalizeContent(splitTitle(String(title ?? '')).content)
+    .toLocaleLowerCase()
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
+/**
+ * Compose a title that does not collide with the reserved titles of sibling
+ * sessions in the same workspace.
+ *
+ * The model is told about existing titles first; this is the deterministic
+ * backstop for when it still returns the same wording (identical forked
+ * conversations are the typical case). A branch gets 「（分支）」 first, then
+ * numbered suffixes; an ordinary near-duplicate gets 「（2）」, 「（3）」…
+ * The suffix is accounted for in the display-width budget, so the title never
+ * overshoots maxTitleCjkCharacters.
+ */
+export function composeUniqueTitle(kind, content, config, reservedKeys, carryEmoji, options = {}) {
+  const reserved = reservedKeys instanceof Set ? reservedKeys : new Set(reservedKeys ?? [])
+  const base = composeTitle(kind, content, config, carryEmoji)
+  if (!reserved.has(titleDedupeKey(base))) return base
+  const candidates = []
+  if (options.branch === true) {
+    candidates.push('（分支）')
+    for (let n = 2; n <= 99; n += 1) candidates.push(`（分支${n}）`)
+  }
+  for (let n = 2; n <= 999; n += 1) candidates.push(`（${n}）`)
+  for (const suffix of candidates) {
+    const candidate = composeTitle(kind, content, config, carryEmoji, suffix)
+    if (!reserved.has(titleDedupeKey(candidate))) return candidate
+  }
+  return base
 }
 
 /**
@@ -518,11 +555,15 @@ export function fallbackTitle(messages, config) {
 }
 
 /** Frame the selection as JSON so user text cannot break structural delimiters. */
-export function frameInput(messages, currentTitle) {
-  return JSON.stringify({
+export function frameInput(messages, currentTitle, existingTitles = []) {
+  const payload = {
     currentTitle: currentTitle ?? null,
     userMessages: messages.map(message => ({ seq: message.seq, text: message.text })),
-  })
+  }
+  if (Array.isArray(existingTitles) && existingTitles.length > 0) {
+    payload.existingTitles = existingTitles.slice(0, 40)
+  }
+  return JSON.stringify(payload)
 }
 
 /** Keep the oldest prompt as an anchor plus the newest window, bounded by count. */
@@ -577,19 +618,19 @@ export function pickMessagesWithContext(messages, config) {
  * Sample the conversation down to the configured byte budget. Long sessions
  * lose older middle prompts instead of failing the request outright.
  */
-export function selectInput(messages, currentTitle, config) {
+export function selectInput(messages, currentTitle, config, existingTitles = []) {
   let picked = pickMessagesWithContext(messages, config)
-  let input = frameInput(picked, currentTitle)
+  let input = frameInput(picked, currentTitle, existingTitles)
   let guard = config.maxMessages + 8
   while (Buffer.byteLength(input, 'utf8') > config.maxInputBytes && picked.length > 1 && guard-- > 0) {
     picked = [picked[0], ...picked.slice(Math.max(2, Math.ceil(picked.length / 2)))]
-    input = frameInput(picked, currentTitle)
+    input = frameInput(picked, currentTitle, existingTitles)
   }
   while (Buffer.byteLength(input, 'utf8') > config.maxInputBytes && guard-- > 0) {
     const chars = Array.from(picked[0].text)
     if (chars.length <= 8) throw new Error('session-status-title: the newest prompt alone exceeds maxInputBytes')
     picked = [{ ...picked[0], text: chars.slice(0, Math.floor(chars.length / 2)).join('') + ELLIPSIS }]
-    input = frameInput(picked, currentTitle)
+    input = frameInput(picked, currentTitle, existingTitles)
   }
   if (Buffer.byteLength(input, 'utf8') > config.maxInputBytes) {
     throw new Error('session-status-title: could not fit the conversation into maxInputBytes')
@@ -662,7 +703,7 @@ export function buildSystemPrompt(config) {
       + rules.map(rule => rule.keyword + '→' + rule.kind.label).join('、') + '。'
   return [
     '你在为 AI 编程助手（DeepSeek Harness）的一个会话命名。标题由程序拼成「一个类型表情 + 内容」，你只负责选类型和写内容。',
-    '输入是一个 JSON 对象：userMessages 按时间顺序列出用户在这个会话里说过的话，为了节省长度可能省略了较早的部分；currentTitle 是当前标题，没有则为 null。',
+    '输入是一个 JSON 对象：userMessages 按时间顺序列出用户在这个会话里说过的话，为了节省长度可能省略了较早的部分；currentTitle 是当前标题，没有则为 null；existingTitles 是同工作区其他会话正在使用的标题，没有则为空。',
     '只输出一个 JSON 对象，不要代码块、不要解释、不要多余文字，形如：',
     '{"kind":"开发","title":"DSH 自动改名插件"}',
     '字段要求：',
@@ -670,6 +711,7 @@ export function buildSystemPrompt(config) {
     '- title 是不含表情的内容部分，**必须短**：中文不超过 ' + budget + ' 个字，其他语言约 ' + config.targetWords + ' 个词。',
     '- 表情由程序自动加在前面，title 里不要再写任何表情、方括号或【】。',
     '- title 要具体、可辨识，点明真正在做的对象或任务；不要用「帮助」「问题」「对话」「聊天」这类空泛词。',
+    '- 不能与其他会话重名：有 existingTitles 时，不能与其中任何一条相同（忽略表情、空格、大小写和标点后也不能相同）；话题相近时，要写出这个会话独有的对象、阶段、动作或差异，不要只换一个同义词。',
     '- ' + language,
     '- ' + keep,
     '- 内容不足以命名时，给出最简短合理的类型和内容。',

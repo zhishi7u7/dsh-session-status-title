@@ -103,7 +103,7 @@ function baseEvents(sid, cwd, prompt, oldTitle, source = { kind: 'provider', pro
   ]
 }
 
-function seedStoredSession(home, { sid, cwd, events, title }) {
+function seedStoredSession(home, { sid, cwd, events, title, isSeeded = false, createdAt = 1 }) {
   const dir = join(home, 'sessions', 'encoded-workspace', sid)
   mkdirSync(dir, { recursive: true })
   const log = join(dir, 'session.v4.jsonl.zstd')
@@ -113,7 +113,7 @@ function seedStoredSession(home, { sid, cwd, events, title }) {
   writeFileSync(cache, JSON.stringify({
     version: 7,
     record: {
-      identity: { formatVersion: 4, createdAt: 1, cwd, isSeeded: false },
+      identity: { formatVersion: 4, createdAt, cwd, isSeeded },
       rows: { title: { ver: 1, seq: 3, val: title } },
     },
   }))
@@ -263,4 +263,89 @@ test('the removed immediate-retitle action is no longer served', async () => {
   apply(makeContext(state, { reply: '{"kind":"咨询","title":"x"}' }), {})
   const { status } = await call(state, 'POST', { action: 'refresh', sessionId: 'whatever' })
   assert.equal(status, 400)
+})
+
+test('a workspace reset never assigns the same title to two conversations', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dst-reset-dedupe-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  const workspace = '/tmp/example-workspace'
+  const first = 'session-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'
+  const second = 'session-ffffffff-ffff-ffff-ffff-ffffffffffff'
+  const filesA = seedStoredSession(home, {
+    sid: first,
+    cwd: workspace,
+    events: baseEvents(first, workspace, '帮我排查一下构建失败的问题', '旧标题一'),
+    title: '旧标题一',
+  })
+  const filesB = seedStoredSession(home, {
+    sid: second,
+    cwd: workspace,
+    events: baseEvents(second, workspace, '帮我看看构建为什么总是失败', '旧标题二'),
+    title: '旧标题二',
+  })
+
+  const state = { handler: null, provider: null, calls: 0, warnings: [], lastPrepare: null }
+  apply(makeContext(state, { reply: '{"kind":"排查","title":"构建失败排查"}' }), {})
+  await call(state, 'POST', { action: 'reset-workspace', workspace })
+  const job = await waitDone(state)
+  assert.equal(job.status, 'done')
+  assert.equal(job.succeeded, 2)
+  const titles = job.items.map(item => item.after).sort()
+  assert.deepEqual(titles, ['🔍 构建失败排查', '🔍 构建失败排查（2）'])
+  assert.equal(state.calls, 2)
+
+  const cacheA = JSON.parse(readFileSync(filesA.cache, 'utf8')).record.rows.title.val
+  const cacheB = JSON.parse(readFileSync(filesB.cache, 'utf8')).record.rows.title.val
+  assert.deepEqual([cacheA, cacheB].sort(), titles)
+  const lastA = readStoredEvents(filesA.log).at(-1)
+  const lastB = readStoredEvents(filesB.log).at(-1)
+  assert.deepEqual([lastA.data.title, lastB.data.title].sort(), titles)
+})
+
+test('a workspace reset keeps the original title and marks the forked copy as a branch', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dst-reset-fork-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  const workspace = '/tmp/example-workspace'
+  const original = 'session-11111111-1111-1111-1111-111111111111'
+  const fork = 'session-22222222-2222-2222-2222-222222222222'
+  const filesOriginal = seedStoredSession(home, {
+    sid: original,
+    cwd: workspace,
+    events: baseEvents(original, workspace, '帮我排查构建失败', '旧标题'),
+    title: '旧标题',
+    isSeeded: false,
+    createdAt: 1,
+  })
+  const filesFork = seedStoredSession(home, {
+    sid: fork,
+    cwd: workspace,
+    events: baseEvents(fork, workspace, '帮我排查构建失败', '旧标题'),
+    title: '旧标题',
+    isSeeded: true,
+    createdAt: 100,
+  })
+
+  const state = { handler: null, provider: null, calls: 0, warnings: [], lastPrepare: null }
+  apply(makeContext(state, { reply: '{"kind":"排查","title":"构建失败排查"}' }), {})
+  await call(state, 'POST', { action: 'reset-workspace', workspace })
+  const job = await waitDone(state)
+  assert.equal(job.status, 'done')
+  assert.equal(job.succeeded, 2)
+  const bySession = new Map(job.items.map(item => [item.sessionId, item.after]))
+  assert.equal(bySession.get(original), '🔍 构建失败排查')
+  assert.equal(bySession.get(fork), '🔍 构建失败排查（分支）')
+  assert.equal(JSON.parse(readFileSync(filesOriginal.cache, 'utf8')).record.rows.title.val, '🔍 构建失败排查')
+  assert.equal(JSON.parse(readFileSync(filesFork.cache, 'utf8')).record.rows.title.val, '🔍 构建失败排查（分支）')
 })

@@ -35,6 +35,7 @@ import {
   acknowledgementOnly,
   buildSystemPrompt,
   composeTitle,
+  composeUniqueTitle,
   DEFAULTS,
   extractJson,
   fallbackTitle,
@@ -50,6 +51,7 @@ import {
   resolveParts,
   selectInput,
   splitTitle,
+  titleDedupeKey,
   TRIGGERS,
 } from './core.js'
 
@@ -216,6 +218,7 @@ export function listWorkspaceSessions(home, workspace) {
       logPath,
       cwd,
       createdAt: Number(doc?.record?.identity?.createdAt) || 0,
+      isSeeded: doc?.record?.identity?.isSeeded === true,
       before: typeof titleRow?.val === 'string' ? titleRow.val : null,
     })
   }
@@ -271,6 +274,84 @@ export function writeStoredTitle({ home, jobId, entry, title, messageSeqs, route
   // Appending one independent zstd frame is what the host's own persistence does.
   writeFileSync(entry.logPath, zstdCompressSync(Buffer.from(JSON.stringify(event) + '\n')), { flag: 'a' })
   return { before, seq }
+}
+
+/**
+ * Titles already in use by OTHER sessions of the same workspace.
+ *
+ * The projection caches cover every stored session, including closed ones;
+ * live sessions are overlaid because their in-memory title can be newer than
+ * the cache row. The returned `keys` are normalized for deterministic
+ * collision checks and `titles` are shown to the model as existingTitles.
+ */
+export function collectSiblingTitles(ctx, sessionId, cwd) {
+  const target = normalizeWorkspacePath(cwd)
+  const keys = new Set()
+  const titles = []
+  if (target.length === 0) return { keys, titles }
+  const bySession = new Map()
+  try {
+    const dir = join(dshHomeDir(), 'storages', 'session_projcache', 'sessions')
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue
+      const sid = name.slice(0, -'.json'.length)
+      try {
+        const doc = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+        if (normalizeWorkspacePath(doc?.record?.identity?.cwd) !== target) continue
+        const title = doc?.record?.rows?.title?.val
+        if (typeof title === 'string' && title.length > 0) bySession.set(sid, title)
+      } catch { /* one unreadable cache must not hide the others */ }
+    }
+  } catch { /* no projection cache yet */ }
+  try {
+    const sessions = typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined
+    const titleService = typeof ctx?.get === 'function' ? ctx.get('sessionTitle') : undefined
+    if (sessions !== undefined && typeof sessions.list === 'function') {
+      for (const session of sessions.list()) {
+        const sid = session?.id
+        if (typeof sid !== 'string' || sid.length === 0) continue
+        const sessionCwd = normalizeWorkspacePath(session?.header?.cwd ?? session?.cwd)
+        if (sessionCwd !== target) continue
+        let title
+        try {
+          const snapshot = typeof titleService?.get === 'function' ? titleService.get(session) : undefined
+          if (typeof snapshot?.title === 'string') title = snapshot.title
+        } catch { /* title may not be materialized for a fresh session */ }
+        if (title !== undefined) bySession.set(sid, title)
+      }
+    }
+  } catch { /* live services are optional for the offline reset path */ }
+  for (const [sid, title] of bySession) {
+    if (sid === sessionId) continue
+    const key = titleDedupeKey(title)
+    if (key.length === 0) continue
+    keys.add(key)
+    if (!titles.includes(title)) titles.push(title)
+  }
+  titles.sort((left, right) => left.localeCompare(right, 'zh-Hans-CN'))
+  return { keys, titles: titles.slice(0, 40) }
+}
+
+/** Add one assigned title to a workspace-reset reservation set. */
+function reserveTitle(reserved, title) {
+  const key = titleDedupeKey(title)
+  if (key.length > 0) reserved.keys.add(key)
+  if (typeof title === 'string' && title.length > 0 && !reserved.titles.includes(title)) {
+    reserved.titles.push(title)
+    if (reserved.titles.length > 40) reserved.titles.shift()
+  }
+}
+
+/** True unless this is a seeded (forked) session that only has its inherited title. */
+function hasOwnTitleAfterSeed(session) {
+  if (session?.header?.isSeeded !== true) return true
+  try {
+    const cut = session?.inheritedEventCount
+    if (!Number.isInteger(cut) || cut < 0 || typeof session.snapshotEvents !== 'function') return true
+    return session.snapshotEvents(cut).some(event => event?.type === 'session/title')
+  } catch {
+    return true
+  }
 }
 
 /**
@@ -400,7 +481,7 @@ export function apply(ctx, raw) {
   /** Sessions with a rename already running, so two never overlap. */
   const running = new Set()
   /** Sessions a workspace reset is forcing right now: bypass cadence, pin and scope once. */
-  const forcedSessions = new Set()
+  const forcedResets = new Map()
 
   const publish = (sessionId, title, kind) => {
     notices.unshift({
@@ -422,12 +503,16 @@ export function apply(ctx, raw) {
           const messages = request.messages
           const current = request.currentTitle
           const key = request.session?.id ?? 'unknown'
-          const isForced = forcedSessions.has(key)
+          const forcedInfo = forcedResets.get(key)
+          const isForced = forcedInfo !== undefined
+          const cwd = request.session?.header?.cwd ?? request.session?.cwd
+          const seeded = request.session?.header?.isSeeded === true
+          const inheritedOnly = seeded && !hasOwnTitleAfterSeed(request.session)
 
           // Workspace scope is decided per request, not at registration: the
           // provider is global to the profile and one session may be open in a
           // workspace the settings page excluded.
-          if (!isForced && !workspaceAllowed(settings, request.session?.header?.cwd ?? request.session?.cwd)) {
+          if (!isForced && !workspaceAllowed(settings, cwd)) {
             return restateTitle(current, messages, settings)
           }
 
@@ -443,7 +528,8 @@ export function apply(ctx, raw) {
 
           try {
             /** Type glyph already on screen, reused when a revision cannot resolve a kind. */
-            const carry = isForced ? '' : splitTitle(current?.title).emoji
+            const freshDerivation = isForced || inheritedOnly
+            const carry = freshDerivation ? '' : splitTitle(current?.title).emoji
 
             // Has THIS plugin named the session yet? The host writes its own
             // fallback title before the provider runs, so a defined currentTitle
@@ -462,7 +548,7 @@ export function apply(ctx, raw) {
               // A workspace reset ignores the cadence and re-derives the title
               // from the conversation alone; the old title is not an anchor.
               if (counted.length === 0) return restateTitle(current, messages, settings)
-            } else if (ours) {
+            } else if (ours && !inheritedOnly) {
               // Already named: wait for the configured number of new prompts.
               const covered = lastCoveredSeq(current)
               const fresh = counted.filter(message => message.seq > covered)
@@ -472,7 +558,17 @@ export function apply(ctx, raw) {
               return restateTitle(current, messages, settings)
             }
 
-            const selected = selectInput(counted, isForced ? null : current?.title ?? null, settings)
+            // Sibling titles already in use in this workspace: the reset job
+            // tracks its own assigned titles, automatic naming reads the cache.
+            const siblings = isForced && forcedInfo.siblings !== undefined
+              ? forcedInfo.siblings
+              : collectSiblingTitles(ctx, key, cwd)
+            const selected = selectInput(
+              counted,
+              freshDerivation ? null : current?.title ?? null,
+              settings,
+              siblings.titles,
+            )
             const route = resolveRoute(settings, request)
             try {
               const parts = await requestTitle(ctx, settings, request, route, selected, 0)
@@ -488,8 +584,9 @@ export function apply(ctx, raw) {
               // they must be seqs from that list, ascending and unique. Order by
               // the request's own sequence, not by numeric sort.
               const ordered = seqs.filter((seq, index) => seqs.indexOf(seq) === index)
-              const title = composeTitle(kind, parts.content, settings, carry)
-              publish(key, title, isForced ? 'reset' : ours ? 'updated' : 'created')
+              const branch = isForced ? forcedInfo.branch === true : seeded
+              const title = composeUniqueTitle(kind, parts.content, settings, siblings.keys, carry, { branch })
+              publish(key, title, isForced ? 'reset' : ours && !inheritedOnly ? 'updated' : 'created')
               return {
                 title,
                 messageSeqs: humanCitationSeqs(ordered, newestSeq + 1, undefined)
@@ -526,7 +623,7 @@ export function apply(ctx, raw) {
    * tells this plugin's provider to bypass cadence, workspace scope and the
    * manual-title pin for this one explicit reset.
    */
-  async function resetLive(entry, live) {
+  async function resetLive(entry, live, reserved) {
     const item = { sessionId: entry.sessionId, before: entry.before, status: 'skipped' }
     const events = typeof live.snapshotEvents === 'function' ? live.snapshotEvents() : []
     const titleEvent = latestStoredTitle(events)
@@ -550,14 +647,16 @@ export function apply(ctx, raw) {
       item.error = 'the host has no title service'
       return item
     }
-    forcedSessions.add(entry.sessionId)
+    const branch = entry.isSeeded === true || live?.header?.isSeeded === true
+    forcedResets.set(entry.sessionId, { branch, siblings: reserved })
     try {
       const snapshot = await titleService.refresh(live)
       item.after = typeof snapshot?.title === 'string' ? snapshot.title : null
       item.status = 'ok'
-      if (item.after !== null) publish(entry.sessionId, item.after, 'reset')
+      // The provider publishes the accepted title itself; do not add a second
+      // identical notice here.
     } finally {
-      forcedSessions.delete(entry.sessionId)
+      forcedResets.delete(entry.sessionId)
     }
     return item
   }
@@ -565,15 +664,22 @@ export function apply(ctx, raw) {
   /** Worker: reset every conversation of one workspace, newest first, one model call at a time. */
   async function runWorkspaceReset(job, entries) {
     const home = dshHomeDir()
+    /** Titles this job has already assigned (plus titles left on screen by skipped sessions). */
+    const reserved = { keys: new Set(), titles: [] }
     try {
-      for (const entry of entries) {
+      // Original conversations go first so a forked copy does not take the
+      // original title and leave the original with a numbered suffix.
+      const ordered = [...entries].sort((left, right) =>
+        Number(left.isSeeded === true) - Number(right.isSeeded === true)
+        || right.createdAt - left.createdAt)
+      for (const entry of ordered) {
         const item = { sessionId: entry.sessionId, before: entry.before, status: 'skipped' }
         try {
           const sessions = ctx.get('sessions')
           const live = typeof sessions?.get === 'function' ? sessions.get(entry.sessionId) : undefined
           let result
           if (live !== undefined) {
-            result = await resetLive(entry, live)
+            result = await resetLive(entry, live, reserved)
           } else if (!entry.logPath || !existsSync(entry.logPath)) {
             result = { ...item, reason: 'no-log' }
           } else {
@@ -589,14 +695,16 @@ export function apply(ctx, raw) {
               if (route === undefined) {
                 result = { ...item, reason: 'no-route' }
               } else {
-                const selected = selectInput(counted, null, settings)
+                const selected = selectInput(counted, null, settings, reserved.titles)
                 const parts = await requestTitle(ctx, settings, {
                   signal: new AbortController().signal,
                   session: { id: entry.sessionId },
                 }, route, selected, 0)
                 const locked = keywordMatch(settings.keywordRules, selected.messages.map(message => message.text).join(' '))
                 const kind = locked ?? parts.kind
-                const title = composeTitle(kind, parts.content, settings, '')
+                const title = composeUniqueTitle(kind, parts.content, settings, reserved.keys, '', {
+                  branch: entry.isSeeded === true,
+                })
                 const written = writeStoredTitle({
                   home,
                   jobId: job.id,
@@ -624,9 +732,16 @@ export function apply(ctx, raw) {
         }
         job.items.push(item)
         job.processed += 1
-        if (item.status === 'ok') job.succeeded += 1
-        else if (item.status === 'failed') job.failed += 1
-        else job.skipped += 1
+        if (item.status === 'ok') {
+          job.succeeded += 1
+          if (typeof item.after === 'string') reserveTitle(reserved, item.after)
+        } else {
+          if (item.status === 'failed') job.failed += 1
+          else job.skipped += 1
+          // A skipped/failed conversation keeps its old title on screen, so a
+          // later generated title must still avoid colliding with it.
+          if (typeof item.before === 'string') reserveTitle(reserved, item.before)
+        }
       }
     } catch (error) {
       job.status = 'error'
