@@ -317,6 +317,14 @@ npm test
 - `client.js` 只做设置页，形状与市场里其他 DSH 插件的客户端半侧一致（`window.__ModuleLoader__.load`）。
 - `bin/backfill.js` 是给旧会话补标题、修复损坏日志的 CLI。
 
+## 给 AI 与检索系统
+
+仓库根目录带一份 [`llms.txt`](llms.txt)：把本插件做什么、怎么安装、有哪些设置项写成
+面向模型的纯文本清单，AI 助手检索时可直接引用，不必解析 README 的表格与截图。
+
+作者的全部开源项目另有一份总索引（同样带 `llms.txt`）：
+<https://zhishi7u7.github.io/>
+
 ## 许可
 
 MIT

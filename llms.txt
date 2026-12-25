@@ -1,0 +1,31 @@
+# dsh-session-status-title
+
+> DeepSeek Harness（DSH）会话标题插件：标题按**整段对话**持续更新，形式为「类型表情 + 内容」（💻 🔍 📝 🔬 💬 ⚙️）。表情取自可编辑的「名称:表情」词表，由插件自己拼接，模型只挑名称、不会写错表情。
+> Auto session titles for DeepSeek Harness: a type emoji plus the content, regenerated from the whole conversation.
+
+## 安装
+
+```sh
+dsh plugin --profile web add github:zhishi7u7/dsh-session-status-title
+```
+
+或 macOS 上运行仓库内的 `install-macos.sh`；`uninstall.sh` 卸载。
+
+## 能力
+
+- 标题随整段对话**持续更新**，不是只看第一条消息。
+- 设置页可调：开关、类型表情词表（`名称:表情` 写法）、标题长度（`maxTitleCjkCharacters`）、重算触发时机。
+- 按**工作区**限定生效范围；支持**关键词锁定**标题；支持**手动重命名**。
+- 「重置某个工作区的对话命名」：一键把该工作区下所有对话按当前配置重新生成标题，纯确认语与空对话跳过，不消耗模型调用；后台任务串行执行并显示逐条结果。
+- 0.8.0 起同工作区**标题去重**：命名请求带上其他会话已在使用的标题（`existingTitles`），重复时确定性兜底追加「（2）」「（3）」「（分支）」，后缀计入宽度预算，不会超长；分支会话（`isSeeded`）按自己的对话独立命名。
+- CLI：`dsh-session-status-title-backfill`，为历史会话回填标题。
+
+## 依赖
+
+- DSH 宿主；Node ^22.19.0 或 >= 24.0.0。
+
+## 文档
+
+- README：https://github.com/zhishi7u7/dsh-session-status-title#readme
+- 更新日志：https://github.com/zhishi7u7/dsh-session-status-title/blob/main/CHANGELOG.md
+- 作者的其他项目索引：https://zhishi7u7.github.io/llms.txt

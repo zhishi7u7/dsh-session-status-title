@@ -29,7 +29,8 @@
     "LICENSE",
     "install-macos.sh",
     "uninstall.sh",
-    "test"
+    "test",
+    "llms.txt"
   ],
   "scripts": {
     "test": "node --test test/core.test.js test/provider.test.js test/backfill.test.js test/reset.test.js test/dedupe.test.js"
