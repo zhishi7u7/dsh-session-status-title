@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-status-title",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "根据整段对话自动生成「类型表情 + 内容」形式的会话标题（如 💻 DSH 自动改名插件），带设置页可调开关、类型表情词表、长度与触发时机。",
   "type": "module",
   "main": "./index.js",
@@ -33,7 +33,7 @@
     "llms.txt"
   ],
   "scripts": {
-    "test": "node --test test/core.test.js test/provider.test.js test/backfill.test.js test/reset.test.js test/dedupe.test.js"
+    "test": "node --test test/core.test.js test/provider.test.js test/backfill.test.js test/reset.test.js test/dedupe.test.js test/workspace.test.js"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

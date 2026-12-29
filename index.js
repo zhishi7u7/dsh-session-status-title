@@ -860,24 +860,49 @@ export function sanitizePatch(body) {
  * gives the settings page the same titles and paths the user already knows, so
  * the picker never asks them to type an absolute path from memory. A missing or
  * unreadable registry is not an error — the page then falls back to free text.
+ *
+ * The registry has two stored shapes. The current one keeps the directory in
+ * the environment record: the workspace names an environment and the
+ * environment lists its resources, the first of which is the main folder. The
+ * older one put the path on the workspace record itself. Both are read, so a
+ * host upgrade does not empty the picker.
  */
-function listWorkspaces() {
-  const home = dshHomeDir()
+export function listWorkspaces(home = dshHomeDir()) {
+  let doc
   try {
-    const raw = readFileSync(join(home, 'storages', 'workspace.json'), 'utf8')
-    const doc = JSON.parse(raw)
-    const table = doc?.tables?.workspaces ?? {}
-    const out = []
-    for (const entry of Object.values(table)) {
-      const path = normalizeWorkspacePath(entry?.path)
-      if (path.length === 0) continue
-      out.push({ path, title: typeof entry?.title === 'string' && entry.title.length > 0 ? entry.title : path })
-    }
-    out.sort((left, right) => left.title.localeCompare(right.title, 'zh-Hans-CN'))
-    return out
+    doc = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
   } catch {
     return []
   }
+  const workspaces = doc?.tables?.workspaces ?? {}
+  const environments = doc?.tables?.environments ?? {}
+  const out = []
+  for (const [id, entry] of Object.entries(workspaces)) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const environment = environments[entry.defaultEnvironmentId]
+    const resources = Array.isArray(environment?.resources) ? environment.resources : []
+    const main = resources.find(resource => resource?.kind === 'dir') ?? resources[0]
+    const path = normalizeWorkspacePath(entry.path ?? main?.path)
+    if (path.length === 0) continue
+    out.push({
+      id,
+      path,
+      title: typeof entry.title === 'string' && entry.title.length > 0 ? entry.title : path,
+    })
+  }
+  // The registry keeps the sidebar's display order in global.workspaceIds.
+  const order = Array.isArray(doc?.global?.workspaceIds) ? doc.global.workspaceIds : []
+  if (order.length > 0) {
+    const position = new Map(order.map((id, index) => [id, index]))
+    out.sort((left, right) => {
+      const leftIndex = position.get(left.id) ?? Number.MAX_SAFE_INTEGER
+      const rightIndex = position.get(right.id) ?? Number.MAX_SAFE_INTEGER
+      return leftIndex - rightIndex
+    })
+  } else {
+    out.sort((left, right) => left.title.localeCompare(right.title, 'zh-Hans-CN'))
+  }
+  return out
 }
 
 /** Accept a list of workspace paths, normalised and de-duplicated. */
