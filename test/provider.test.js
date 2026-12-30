@@ -170,7 +170,7 @@ test('a retired stage field in an older title is not kept', async () => {
   assert.equal(result.title, '💻 保留旧表情')
 })
 
-test('a failed title request keeps the current title instead of breaking the turn', async () => {
+test('a failed title request keeps an owned title, and rejects when the session has none yet', async () => {
   const ctx = {
     logger: () => ({ warn: () => {} }),
     sessionTitle: { register: provider => { ctx.provider = provider } },
@@ -192,10 +192,67 @@ test('a failed title request keeps the current title instead of breaking the tur
   const kept = await ctx.provider.generate(request([{ seq: 1, text: 'x' }, { seq: 2, text: '换个话题聊聊部署' }], current))
   assert.equal(kept.title, current.title)
   assert.deepEqual(kept.messageSeqs, [1])
+  // A restate after a failed revision must not claim a model produced it.
+  assert.equal('model' in kept, false)
 
-  const first = await ctx.provider.generate(request([{ seq: 1, text: '帮我把登录接口的超时问题查一下' }]))
-  assert.ok(first.title.length > 0)
-  assert.ok(!/^[\p{Extended_Pictographic}]/u.test(first.title))
+  // No title of our own yet: reject so the host keeps its fallback and the
+  // next prompt retries, instead of recording the fallback as a provider title.
+  await assert.rejects(
+    ctx.provider.generate(request([{ seq: 1, text: '帮我把登录接口的超时问题查一下' }])),
+    /boom/,
+  )
+})
+
+test('a failed first request leaves the next prompt to retry instead of freezing on the fallback', async () => {
+  let fail = true
+  const state = { provider: null, calls: 0, warnings: [] }
+  const ctx = {
+    logger: () => ({ warn: message => state.warnings.push(message) }),
+    sessionTitle: { register: provider => { state.provider = provider } },
+    llm: {
+      async prepareCall() {
+        return {
+          config: {},
+          stream: async function* () {
+            state.calls += 1
+            if (fail) {
+              yield { type: 'finish', reason: { kind: 'error', failure: { message: '429 rate limited', code: 'RATE_LIMIT' } } }
+              return
+            }
+            yield { type: 'text-delta', text: '{"kind":"排查","title":"换包签名校验失败"}' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    },
+    inject: () => () => {},
+    effect: () => {},
+  }
+  apply(ctx, {})
+  await assert.rejects(
+    state.provider.generate(request([{ seq: 9, text: '失败: 无法核实新版宿主签名或文件归属，取消换包。' }])),
+    /429/,
+  )
+  // The host kept its fallback title (raw first-message text).
+  const fallback = fallbackTitled('失败: 无法核实新版宿主签名', [9])
+  fail = false
+  const first = await state.provider.generate(request([{ seq: 27, text: '模型换好了，继续看这个报错' }], fallback))
+  assert.equal(state.calls, 2)
+  assert.equal(first.title, '🔍 换包签名校验失败')
+})
+
+test('a provider title without a type prefix counts as unnamed and is re-derived', async () => {
+  // Reproduces the stuck state: the host fallback text was recorded as a
+  // provider title, so the title looked named but had no type glyph.
+  const { ctx, state } = makeContext('{"kind":"排查","title":"换包签名校验失败"}')
+  apply(ctx, { trigger: 'every-n', everyNPrompts: 50 })
+  const stillFallback = titled('失败: 无法核实新版宿主签名', [9])
+  const result = await state.provider.generate(request([
+    { seq: 9, text: '失败: 无法核实新版宿主签名或文件归属，取消换包。' },
+    { seq: 27, text: '换了个模型，再看下这个问题' },
+  ], stillFallback))
+  assert.equal(state.calls, 1)
+  assert.equal(result.title, '🔍 换包签名校验失败')
 })
 
 test('a registration clash is reported and never thrown', () => {
@@ -260,12 +317,39 @@ test('a truncated stream still yields the title it already produced', async () =
   assert.equal(result.title, '🔍 标题不再更新')
 })
 
-test('the title request never forces a reasoning effort', async () => {
+test('the title request picks the lowest reasoning effort the model offers', async () => {
   const effortSeen = []
   const { ctx, state } = makeContextWithFinish('{"kind":"开发","title":"X"}', 'stop', effortSeen)
   apply(ctx, {})
   await state.provider.generate(request([{ seq: 1, text: '做点东西' }]))
-  assert.deepEqual(effortSeen, [undefined])
+  assert.deepEqual(effortSeen, ['max'])
+})
+
+test('a model without reasoning metadata gets no reasoning effort at all', async () => {
+  const effortSeen = []
+  const state = { provider: null, calls: 0, warnings: [] }
+  const ctx = {
+    logger: () => ({ warn: message => state.warnings.push(message) }),
+    sessionTitle: { register: provider => { state.provider = provider } },
+    llm: {
+      async prepareCall(config, signal, configure) {
+        if (typeof configure === 'function') effortSeen.push(configure({}, {}))
+        return {
+          config: {},
+          stream: async function* () {
+            state.calls += 1
+            yield { type: 'text-delta', text: '{"kind":"开发","title":"X"}' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    },
+    inject: () => () => {},
+    effect: () => {},
+  }
+  apply(ctx, {})
+  await state.provider.generate(request([{ seq: 1, text: '做点东西' }]))
+  assert.deepEqual(effortSeen, [{}])
 })
 
 test('a workspace outside the scope never spends a model call', async () => {
@@ -326,12 +410,13 @@ test('a keyword rule overrides the type the model chose', async () => {
 test('an unparsable answer is retried once', async () => {
   const { ctx, state } = makeContext('抱歉，我无法完成这个请求。')
   apply(ctx, { maxRetries: 1 })
-  const result = await state.provider.generate(request([{ seq: 1, text: '帮我做个插件' }]))
-  // The retry still produced nothing usable, so the current title is kept —
-  // but the model was asked twice.
+  // The retry still produced nothing usable: reject instead of claiming a
+  // title, so the host keeps its fallback and the next prompt tries again.
+  await assert.rejects(
+    state.provider.generate(request([{ seq: 1, text: '帮我做个插件' }])),
+    /empty title/,
+  )
   assert.equal(state.calls, 2)
-  assert.equal(typeof result.title, 'string')
-  assert.ok(result.title.length > 0)
 })
 
 test('a retry that succeeds returns the parsed title', async () => {

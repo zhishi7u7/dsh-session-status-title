@@ -51,6 +51,7 @@ import {
   resolveParts,
   selectInput,
   splitTitle,
+  statusPrefix,
   titleDedupeKey,
   TRIGGERS,
 } from './core.js'
@@ -355,6 +356,24 @@ function hasOwnTitleAfterSeed(session) {
 }
 
 /**
+ * True when the title begins with one of the configured type prefixes.
+ *
+ * A genuine title from this plugin is always "类型前缀 + 内容". When the host
+ * kept a fallback title (first message text, no prefix) and the provider call
+ * failed, that fallback used to be recorded as a provider title — exactly the
+ * same text, so the session looked named and the cadence never retried it.
+ * Treating a prefix-less title as unnamed lets the next prompt fetch a real one.
+ */
+function hasTypePrefix(title, settings) {
+  const text = typeof title === 'string' ? title : ''
+  if (text.length === 0) return false
+  return settings.statusKinds.some(entry => {
+    const prefix = statusPrefix(entry)
+    return prefix.length > 0 && text.startsWith(prefix)
+  })
+}
+
+/**
  * Stream one auxiliary title request and return its text plus terminal reason.
  *
  * The returned text may be truncated: the JSON object is often complete before
@@ -372,7 +391,15 @@ async function completeTitle(ctx, config, request, route, system, input) {
   const call = await ctx.llm.prepareCall(
     { provider: route.provider, model: route.model, maxTokens: config.maxOutputTokens },
     signal,
-    (controls) => controls,
+    (controls, info) => {
+      // A title is a short JSON object. On a thinking model the model default
+      // effort is often "high" (and sometimes the only level), which spends the
+      // whole output budget on reasoning and delays the title by tens of
+      // seconds. Use the lowest effort the model offers, like the host's own
+      // title slot does.
+      const lowest = info?.reasoning?.efforts?.[0]
+      return lowest === undefined ? controls : { ...controls, reasoningEffort: lowest.id }
+    },
   )
   const options = {
     ...call.config,
@@ -535,8 +562,12 @@ export function apply(ctx, raw) {
             // fallback title before the provider runs, so a defined currentTitle
             // does not mean the session has been named. Treating that fallback as
             // a real title is what froze every session on its first message.
+            // A title without a type prefix is not one of ours either: a failed
+            // first request used to restate the host fallback as a provider
+            // title, which made the session look named and froze it for good.
             const ours = current?.source?.kind === 'provider'
               && String(current.source.provider) === String(name)
+              && hasTypePrefix(current.title, settings)
 
             // Prompts that cannot move the topic ("继续", "谢谢", "ok") neither
             // count towards the cadence nor trigger a call.
@@ -601,7 +632,12 @@ export function apply(ctx, raw) {
               // A forced reset is an explicit request: let it fail loudly so the
               // settings page reports the failure instead of showing a fake success.
               if (isForced) throw error
-              return { ...restateTitle(current, messages, settings), model: route }
+              // Never record the host fallback as a provider title: that would
+              // mark the session as named and stop the cadence from retrying.
+              // Rethrow instead — the host keeps its fallback and logs a warning,
+              // and the next prompt schedules a fresh attempt.
+              if (!ours || inheritedOnly) throw error
+              return restateTitle(current, messages, settings)
             }
           } finally {
             running.delete(key)
